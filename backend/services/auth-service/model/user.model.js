@@ -1,36 +1,55 @@
 import mongoose from "mongoose";
 
-const userSchema =
-new mongoose.Schema({
+const userSchema = new mongoose.Schema(
+  {
+    firebaseUid: {
+      type: String,
+      required: true,
+      unique: true,
+    },
 
-   firebaseUid:{
-      type:String,
-      required:true,
-      unique:true
-   },
+    username: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
+      lowercase: true,
+    },
 
-   name:String,
+    name: {
+      type: String,
+      trim: true,
+    },
 
-   email:{
-      type:String,
-      required:true,
-      unique:true
-   },
+    email: {
+      type: String,
+      required: true,
+      unique: true,
+      trim: true,
+      lowercase: true,
+    },
 
+    passwordHash: {
+      type: String,
+      select: false,
+    },
 
-   interviewCoin:{
-      type:Number,
-      default:150
-   }
+    authProvider: {
+      type: String,
+      enum: ["google", "local"],
+      default: "google",
+    },
 
-},{
-   timestamps:true
-});
-
- const User =
-mongoose.model(
-   "User",
-   userSchema
+    interviewCoin: {
+      type: Number,
+      default: 150,
+    },
+  },
+  {
+    timestamps: true,
+  }
 );
+
+const User = mongoose.model("User", userSchema);
 
 export default User;

@@ -94,7 +94,10 @@ export const transcribeAudio = async (data) => {
     const response = await api.post(`/api/interview/transcribe`, data);
     return response.data;
   } catch (error) {
-    console.log(error);
-    return null;
+    const msg =
+      error?.response?.data?.message ||
+      error?.message ||
+      "Speech transcription failed";
+    return { success: false, message: msg, text: "" };
   }
 };

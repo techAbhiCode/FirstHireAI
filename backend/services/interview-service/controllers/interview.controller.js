@@ -602,18 +602,20 @@ export const transcribeAudio = async (req, res) => {
       return res.status(200).json({ success: true, text: "" });
     }
 
-    const ext = mimeType.includes("mp4")
+    const cleanMime = String(mimeType).split(";")[0].trim() || "audio/webm";
+
+    const ext = cleanMime.includes("mp4")
       ? "mp4"
-      : mimeType.includes("ogg")
+      : cleanMime.includes("ogg")
       ? "ogg"
-      : mimeType.includes("wav")
+      : cleanMime.includes("wav")
       ? "wav"
-      : mimeType.includes("mpeg")
+      : cleanMime.includes("mpeg") || cleanMime.includes("mp3")
       ? "mp3"
       : "webm";
 
     const formData = new FormData();
-    formData.append("file", new Blob([buffer], { type: mimeType }), `speech.${ext}`);
+    formData.append("file", new Blob([buffer], { type: cleanMime }), `speech.${ext}`);
     formData.append("model", "whisper-large-v3-turbo");
     formData.append("language", String(language).split("-")[0] || "en");
     formData.append(

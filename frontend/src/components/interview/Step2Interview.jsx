@@ -227,7 +227,7 @@ function Step2Interview({ interviewData, user }) {
           for (let i = 0; i < data.length; i++) sum += data[i];
           const level = Math.min(100, Math.round(((sum / data.length) / 90) * 100));
           setMicLevel(level);
-          if (level > 7) {
+          if (level > 5) {
             spokeInSegmentRef.current = true;
             lastSpeechAtRef.current = Date.now();
           }
@@ -317,38 +317,12 @@ function Step2Interview({ interviewData, user }) {
         const shouldDiscard = discardSegmentRef.current;
         const hadSpeech = spokeInSegmentRef.current;
         const chunks = recorderChunksRef.current;
-        const finalMime = recorder.mimeType || mimeType || "audio/webm";
+        const rawMime = recorder.mimeType || mimeType || "audio/webm";
+        const cleanMime = rawMime.split(";")[0].trim() || "audio/webm";
 
         mediaRecorderRef.current = null;
 
-        if (!shouldDiscard && hadSpeech && chunks.length > 0) {
-          const blob = new Blob(chunks, { type: finalMime });
-          if (blob.size > 800) {
-            try {
-              setIsTranscribing(true);
-              const audioBase64 = await blobToBase64(blob);
-              const res = await transcribeAudio({
-                audioBase64,
-                mimeType: finalMime,
-                language: speechLangRef.current,
-              });
-              const text = res?.text?.trim();
-              if (text && !unmountedRef.current) {
-                setAnswer((prev) => {
-                  const trimmed = prev.trimEnd();
-                  return trimmed ? `${trimmed} ${text}` : text;
-                });
-                setSpeechError("");
-              }
-            } catch (err) {
-              console.debug("Transcription error:", err);
-            } finally {
-              if (!unmountedRef.current) setIsTranscribing(false);
-            }
-          }
-        }
-
-        // Start next recording window automatically if still listening
+        // Immediately resume recording next window so no speech between pauses is lost
         if (
           !unmountedRef.current &&
           sttModeRef.current === "cloud" &&
@@ -356,14 +330,51 @@ function Step2Interview({ interviewData, user }) {
           !isAIPlayingRef.current &&
           !loadingRef.current
         ) {
-          setTimeout(() => startListeningRef.current?.(), 120);
+          setTimeout(() => startListeningRef.current?.(), 80);
         } else if (!unmountedRef.current) {
           setIsListening(false);
+        }
+
+        if (!shouldDiscard && hadSpeech && chunks.length > 0) {
+          const blob = new Blob(chunks, { type: cleanMime });
+          if (blob.size > 500) {
+            try {
+              setIsTranscribing(true);
+              const audioBase64 = await blobToBase64(blob);
+              const res = await transcribeAudio({
+                audioBase64,
+                mimeType: cleanMime,
+                language: speechLangRef.current,
+              });
+
+              if (res?.success === false) {
+                if (!unmountedRef.current) {
+                  setSpeechError(res.message || "Cloud voice transcription failed.");
+                }
+              } else {
+                const text = res?.text?.trim();
+                if (text && !unmountedRef.current) {
+                  setAnswer((prev) => {
+                    const trimmed = prev.trimEnd();
+                    return trimmed ? `${trimmed} ${text}` : text;
+                  });
+                  setSpeechError("");
+                }
+              }
+            } catch (err) {
+              if (!unmountedRef.current) {
+                setSpeechError(err?.message || "Speech transcription request failed.");
+              }
+            } finally {
+              if (!unmountedRef.current) setIsTranscribing(false);
+            }
+          }
         }
       };
 
       mediaRecorderRef.current = recorder;
-      recorder.start(300);
+      // Record without timeslice so every stopped segment has a complete, valid WebM header
+      recorder.start();
       setIsListening(true);
       setSpeechError("");
 
@@ -383,7 +394,6 @@ function Step2Interview({ interviewData, user }) {
           discardSegmentRef.current = false;
           rec.stop();
         } else if (!spokeInSegmentRef.current && elapsed >= 5000) {
-          // Reset silent buffer cleanly so audio doesn't pile up
           discardSegmentRef.current = true;
           rec.stop();
         }
