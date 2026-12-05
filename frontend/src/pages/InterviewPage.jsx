@@ -47,8 +47,11 @@ function InterviewPage({user}) {
 
   return (
     <Step2Interview
+      key={interview._id}
       interviewData={{
         interviewId: interview._id,
+        role: interview.role,
+        type: interview.type,
         currentQuestion: interview.currentQuestion,
         totalQuestions: interview.questions.length,
         question: interview.questions[interview.currentQuestion],

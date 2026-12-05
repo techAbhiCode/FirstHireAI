@@ -1,193 +1,530 @@
-import React, { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
-  FiArrowRight, FiClock, FiMessageSquare,
-  FiMic, FiMicOff, FiCamera, FiCameraOff, FiCode,
+  FiArrowRight,
+  FiClock,
+  FiMessageSquare,
+  FiMic,
+  FiMicOff,
+  FiCamera,
+  FiCameraOff,
+  FiCode,
+  FiVolume2,
+  FiRefreshCw,
+  FiTrash2,
+  FiAlertTriangle,
+  FiCheckCircle,
+  FiSliders,
 } from "react-icons/fi";
 import { useNavigate } from "react-router-dom";
 import Timer from "./Timer";
-import maleVideo   from "../../assets/male-ai.mp4";
+import maleVideo from "../../assets/male-ai.mp4";
 import femaleVideo from "../../assets/female-ai.mp4";
 import CodeEditorPanel from "./CodeEditorPanel";
 import { submitAnswer } from "../../api/interview.api";
 
+const DIFFICULTY_STYLES = {
+  easy: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  medium: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  hard: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+};
+
+const hasSpeechRecognitionApi = () =>
+  typeof window !== "undefined" &&
+  Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+
 function Step2Interview({ interviewData, user }) {
   const navigate = useNavigate();
 
-  // ── State ──
-  const [question, setQuestion]         = useState(interviewData.question);
+  // ── Interview State ──
+  const [question, setQuestion] = useState(interviewData.question);
   const [currentIndex, setCurrentIndex] = useState(interviewData.currentQuestion || 0);
-  const [answer, setAnswer]             = useState("");
-  const [feedback, setFeedback]         = useState(null);
-  const [loading, setLoading]           = useState(false);
-  const [timeLeft, setTimeLeft]         = useState(interviewData.question.timer || 60);
-  const [timerActive, setTimerActive]   = useState(true); // paused once the answer is submitted
+  const [answer, setAnswer] = useState("");
+  const [interimText, setInterimText] = useState("");
+  const [feedback, setFeedback] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [timeLeft, setTimeLeft] = useState(interviewData.question?.timer || 60);
+  const [timerActive, setTimerActive] = useState(true);
 
-  // UI toggles
-  const [micOn, setMicOn]       = useState(true); // user's manual preference — only changed by the mic button
+  // ── Media & Speech UI State ──
+  const [speechSupported] = useState(hasSpeechRecognitionApi);
+  const [micOn, setMicOn] = useState(hasSpeechRecognitionApi);
+  const [isListening, setIsListening] = useState(false);
+  const [speechError, setSpeechError] = useState(() =>
+    hasSpeechRecognitionApi()
+      ? ""
+      : "Voice typing requires Chrome or Edge. You can type your answer below."
+  );
+  const [speechLang, setSpeechLang] = useState("en-IN");
+  const [micLevel, setMicLevel] = useState(0);
+
   const [cameraOn, setCameraOn] = useState(false);
   const [codeOpen, setCodeOpen] = useState(false);
 
-  // Speech
-  const [isAIPlaying, setIsAIPlaying]     = useState(false);
-  const [subtitle, setSubtitle]           = useState("");
+  // ── AI Voice State ──
+  const [isAIPlaying, setIsAIPlaying] = useState(false);
+  const [subtitle, setSubtitle] = useState("");
   const [selectedVoice, setSelectedVoice] = useState(null);
-  const [voiceGender, setVoiceGender]     = useState("female");
-  const [introSpoken, setIntroSpoken]     = useState(false);
+  const [voiceGender, setVoiceGender] = useState("female");
+  const [voicesLoaded, setVoicesLoaded] = useState(
+    () => typeof window === "undefined" || !window.speechSynthesis
+  );
+  const [introSpoken, setIntroSpoken] = useState(false);
 
-  // Refs
-  const aiVideoRef    = useRef(null);
-  const userVideoRef  = useRef(null);
+  // ── Refs ──
+  const aiVideoRef = useRef(null);
+  const userVideoRef = useRef(null);
   const recognitionRef = useRef(null);
-  const streamRef      = useRef(null);
+  const recognitionActiveRef = useRef(false);
+  const restartTimerRef = useRef(null);
+  const startRecognitionRef = useRef(null);
 
-  const videoSource  = voiceGender === "male" ? maleVideo : femaleVideo;
-  const userName     = user?.name || "there";
-  const userInitial  = userName.charAt(0).toUpperCase();
-  const progress     = ((currentIndex + 1) / interviewData.totalQuestions) * 100;
+  const camStreamRef = useRef(null);
+  const audioStreamRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const rafRef = useRef(null);
 
-  // Mic is only ever turned on/off by the button (micOn). While the AI is
-  // speaking we still pause the underlying recognition engine so it doesn't
-  // pick up the AI's own voice, but that's just visual/technical — the
-  // button's actual on/off state never changes on its own.
-  const micVisualOn = micOn && !isAIPlaying;
+  const micOnRef = useRef(micOn);
+  const isAIPlayingRef = useRef(isAIPlaying);
+  const loadingRef = useRef(loading);
+  const speechLangRef = useRef(speechLang);
+  const unmountedRef = useRef(false);
 
-  // ── Load voices ──
   useEffect(() => {
-    const load = () => {
-      const voices = window.speechSynthesis.getVoices();
-      if (!voices.length) return;
-      const female = voices.find(v => /zira|samantha|female/i.test(v.name));
-      const male   = voices.find(v => /david|mark|male/i.test(v.name));
-      if (female)      { setSelectedVoice(female); setVoiceGender("female"); }
-      else if (male)   { setSelectedVoice(male);   setVoiceGender("male"); }
-      else             { setSelectedVoice(voices[0]); setVoiceGender("female"); }
-    };
-    load();
-    window.speechSynthesis.onvoiceschanged = load;
-  }, []);
+    micOnRef.current = micOn;
+  }, [micOn]);
 
-  // ── Speech recognition ──
   useEffect(() => {
-    if (!("webkitSpeechRecognition" in window)) return;
-    const rec = new window.webkitSpeechRecognition();
-    rec.lang = "en-US";
-    rec.continuous = true;
-    rec.interimResults = false;
-    rec.onresult = (e) => {
-      const t = e.results[e.results.length - 1][0].transcript;
-      setAnswer((prev) => prev + " " + t);
-    };
-    recognitionRef.current = rec;
-  }, []);
+    isAIPlayingRef.current = isAIPlaying;
+  }, [isAIPlaying]);
 
-  const startMic = () => { try { recognitionRef.current?.start(); } catch {} };
-  const stopMic  = () => { recognitionRef.current?.stop(); };
+  useEffect(() => {
+    loadingRef.current = loading;
+  }, [loading]);
 
-  // Only place that changes the user's mic preference — the button.
-  const toggleMic = () => {
-    if (micOn) {
-      stopMic();
-    } else {
-      startMic();
+  useEffect(() => {
+    speechLangRef.current = speechLang;
+  }, [speechLang]);
+
+  const videoSource = voiceGender === "male" ? maleVideo : femaleVideo;
+  const userName = user?.name || "Candidate";
+  const userInitial = userName.charAt(0).toUpperCase();
+  const progress = ((currentIndex + 1) / Math.max(1, interviewData.totalQuestions || 1)) * 100;
+  const difficultyKey = String(question?.difficulty || "medium").toLowerCase();
+  const difficultyClass =
+    DIFFICULTY_STYLES[difficultyKey] || "bg-white/10 text-white/75 border-white/15";
+
+  // ── Audio Level Monitor ──
+  const stopAudioMonitor = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
-    setMicOn(!micOn);
+    if (audioCtxRef.current) {
+      try {
+        audioCtxRef.current.close();
+      } catch (err) {
+        console.debug("AudioContext close ignored:", err);
+      }
+      audioCtxRef.current = null;
+    }
+    if (audioStreamRef.current) {
+      audioStreamRef.current.getTracks().forEach((t) => t.stop());
+      audioStreamRef.current = null;
+    }
+    setMicLevel(0);
+  }, []);
+
+  const startAudioMonitor = useCallback(async () => {
+    if (audioStreamRef.current) return true;
+    if (!navigator.mediaDevices?.getUserMedia) return true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (unmountedRef.current || !micOnRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      audioStreamRef.current = stream;
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        source.connect(analyser);
+        audioCtxRef.current = ctx;
+
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        const tick = () => {
+          if (unmountedRef.current || !audioStreamRef.current) return;
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) sum += data[i];
+          const avg = sum / data.length;
+          setMicLevel(Math.min(100, Math.round((avg / 90) * 100)));
+          rafRef.current = requestAnimationFrame(tick);
+        };
+        tick();
+      }
+      return true;
+    } catch (err) {
+      const msg =
+        err?.name === "NotAllowedError"
+          ? "Microphone permission denied. Please allow mic access in browser settings."
+          : err?.name === "NotFoundError"
+          ? "No microphone device found. Connect a mic or type your answer."
+          : "Unable to access microphone. Check audio permissions.";
+      setSpeechError(msg);
+      setMicOn(false);
+      return false;
+    }
+  }, []);
+
+  // ── SpeechRecognition Start / Stop Helpers ──
+  const clearRestartTimer = () => {
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
   };
 
-  // ── Camera ──
+  const stopRecognition = useCallback(() => {
+    clearRestartTimer();
+    setInterimText("");
+    if (recognitionRef.current && recognitionActiveRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch (err) {
+        console.debug("Recognition stop ignored:", err);
+      }
+    }
+    recognitionActiveRef.current = false;
+    setIsListening(false);
+  }, []);
+
+  const startRecognition = useCallback(async () => {
+    if (unmountedRef.current) return;
+    if (!micOnRef.current || isAIPlayingRef.current || loadingRef.current) return;
+    if (!recognitionRef.current) return;
+    if (recognitionActiveRef.current) return;
+
+    const ok = await startAudioMonitor();
+    if (!ok) return;
+    if (!micOnRef.current || isAIPlayingRef.current || loadingRef.current) return;
+
+    clearRestartTimer();
+    try {
+      recognitionRef.current.lang = speechLangRef.current;
+      recognitionRef.current.start();
+    } catch (err) {
+      if (err?.name === "InvalidStateError") {
+        restartTimerRef.current = setTimeout(() => {
+          startRecognitionRef.current?.();
+        }, 250);
+      }
+    }
+  }, [startAudioMonitor]);
+
+  useEffect(() => {
+    startRecognitionRef.current = startRecognition;
+  }, [startRecognition]);
+
+  // ── Initialize SpeechRecognition once ──
+  useEffect(() => {
+    unmountedRef.current = false;
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    const rec = new SpeechRec();
+    rec.lang = speechLangRef.current;
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+
+    rec.onstart = () => {
+      recognitionActiveRef.current = true;
+      setIsListening(true);
+      setSpeechError("");
+    };
+
+    rec.onresult = (event) => {
+      let finalChunk = "";
+      let interimChunk = "";
+
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0]?.transcript || "";
+        if (event.results[i].isFinal) {
+          finalChunk += transcript + " ";
+        } else {
+          interimChunk += transcript;
+        }
+      }
+
+      if (finalChunk.trim()) {
+        const cleanChunk = finalChunk.trim();
+        setAnswer((prev) => {
+          const trimmedPrev = prev.trimEnd();
+          if (!trimmedPrev) return cleanChunk;
+          return `${trimmedPrev} ${cleanChunk}`;
+        });
+      }
+      setInterimText(interimChunk.trim());
+    };
+
+    rec.onerror = (event) => {
+      const code = event.error;
+      if (code === "no-speech" || code === "aborted") {
+        return;
+      }
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        recognitionActiveRef.current = false;
+        setIsListening(false);
+        setMicOn(false);
+        stopAudioMonitor();
+        setSpeechError("Microphone / speech permission blocked. Allow mic access in browser settings.");
+        return;
+      }
+      if (code === "audio-capture") {
+        recognitionActiveRef.current = false;
+        setIsListening(false);
+        setMicOn(false);
+        stopAudioMonitor();
+        setSpeechError("No working microphone detected. Check your input device.");
+        return;
+      }
+      if (code === "network") {
+        setSpeechError("Speech service connection issue — retrying...");
+      }
+    };
+
+    rec.onend = () => {
+      recognitionActiveRef.current = false;
+      setIsListening(false);
+      setInterimText("");
+
+      if (!unmountedRef.current && micOnRef.current && !isAIPlayingRef.current && !loadingRef.current) {
+        clearRestartTimer();
+        restartTimerRef.current = setTimeout(() => {
+          startRecognitionRef.current?.();
+        }, 200);
+      }
+    };
+
+    recognitionRef.current = rec;
+
+    return () => {
+      unmountedRef.current = true;
+      clearRestartTimer();
+      try {
+        rec.onend = null;
+        rec.onerror = null;
+        rec.onresult = null;
+        rec.abort();
+      } catch (err) {
+        console.debug("Recognition abort ignored:", err);
+      }
+      stopAudioMonitor();
+    };
+  }, [stopAudioMonitor]);
+
+  // ── Load TTS Voices (never blocks if voices are empty) ──
+  useEffect(() => {
+    if (!window.speechSynthesis) return;
+
+    const pickVoice = () => {
+      const voices = window.speechSynthesis.getVoices();
+      if (!voices.length) return false;
+      const preferredFemale = voices.find((v) =>
+        /zira|samantha|aria|jenny|neerja|heera|female/i.test(v.name)
+      );
+      const preferredMale = voices.find((v) =>
+        /david|mark|guy|prabhat|ravi|male/i.test(v.name)
+      );
+
+      if (preferredFemale) {
+        setSelectedVoice(preferredFemale);
+        setVoiceGender("female");
+      } else if (preferredMale) {
+        setSelectedVoice(preferredMale);
+        setVoiceGender("male");
+      } else {
+        setSelectedVoice(voices[0]);
+      }
+      setVoicesLoaded(true);
+      return true;
+    };
+
+    const initialTimer = setTimeout(() => {
+      const found = pickVoice();
+      if (!found) {
+        // Fallback if browser delays/skips onvoiceschanged
+        setTimeout(() => setVoicesLoaded(true), 1000);
+      }
+    }, 0);
+
+    window.speechSynthesis.onvoiceschanged = pickVoice;
+
+    return () => {
+      clearTimeout(initialTimer);
+      window.speechSynthesis.onvoiceschanged = null;
+    };
+  }, []);
+
+  const handleVoiceGenderToggle = () => {
+    const nextGender = voiceGender === "female" ? "male" : "female";
+    setVoiceGender(nextGender);
+    const voices = window.speechSynthesis?.getVoices() || [];
+    if (voices.length) {
+      const match =
+        nextGender === "male"
+          ? voices.find((v) => /david|mark|guy|prabhat|ravi|male/i.test(v.name))
+          : voices.find((v) => /zira|samantha|aria|jenny|neerja|heera|female/i.test(v.name));
+      if (match) setSelectedVoice(match);
+    }
+  };
+
+  const handleLanguageChange = (lang) => {
+    setSpeechLang(lang);
+    speechLangRef.current = lang;
+    if (micOn && !isAIPlaying && !loading) {
+      stopRecognition();
+      setTimeout(() => startRecognition(), 220);
+    }
+  };
+
+  // ── Toggle Mic ──
+  const toggleMic = async () => {
+    if (!speechSupported) return;
+    setSpeechError("");
+    if (micOn) {
+      setMicOn(false);
+      micOnRef.current = false;
+      stopRecognition();
+      stopAudioMonitor();
+    } else {
+      setMicOn(true);
+      micOnRef.current = true;
+      if (!isAIPlayingRef.current) {
+        await startRecognition();
+      }
+    }
+  };
+
+  // ── Toggle Camera ──
   const toggleCamera = async () => {
     if (cameraOn) {
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
+      camStreamRef.current?.getTracks().forEach((t) => t.stop());
+      camStreamRef.current = null;
       setCameraOn(false);
     } else {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-        streamRef.current = stream;
+        camStreamRef.current = stream;
         setCameraOn(true);
         setTimeout(() => {
           if (userVideoRef.current) userVideoRef.current.srcObject = stream;
-        }, 100);
-      } catch { setCameraOn(false); }
+        }, 80);
+      } catch {
+        setCameraOn(false);
+      }
     }
   };
 
-  // ── Speak ──
-  const speakText = (text) =>
-    new Promise((resolve) => {
-      if (!window.speechSynthesis || !selectedVoice || !text?.trim()) { resolve(); return; }
+  // ── Speak Text via SpeechSynthesis ──
+  const speakText = useCallback(
+    (text) =>
+      new Promise((resolve) => {
+        if (!window.speechSynthesis || !text?.trim()) {
+          isAIPlayingRef.current = false;
+          setIsAIPlaying(false);
+          if (micOnRef.current) startRecognition();
+          resolve();
+          return;
+        }
 
-      // Cancel anything currently speaking first.
-      window.speechSynthesis.cancel();
+        window.speechSynthesis.cancel();
+        let finished = false;
+        let safetyTimer = null;
 
-      // Chrome has a known race condition where calling speak() right after
-      // cancel() causes the new utterance's onend to fire instantly without
-      // actually speaking. A tiny delay avoids that.
-      setTimeout(() => {
-        const utter = new SpeechSynthesisUtterance(
-          text.replace(/,/g, ", ... ").replace(/\./g, ". ... ")
-        );
-        utter.voice  = selectedVoice;
-        utter.rate   = 0.92;
-        utter.pitch  = 1.05;
-        utter.volume = 1;
-        utter.onstart = () => {
-          setIsAIPlaying(true);
-          // Pause recognition only while AI is actually speaking, so it
-          // doesn't capture the AI's own voice. This doesn't change micOn.
-          stopMic();
-          aiVideoRef.current?.play();
-        };
-        utter.onend = () => {
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          if (safetyTimer) clearTimeout(safetyTimer);
           aiVideoRef.current?.pause();
           if (aiVideoRef.current) aiVideoRef.current.currentTime = 0;
+          isAIPlayingRef.current = false;
           setIsAIPlaying(false);
-          // Resume listening only if the user's mic preference is still on.
-          if (micOn) startMic();
-          setTimeout(() => { setSubtitle(""); resolve(); }, 300);
+          if (micOnRef.current && !loadingRef.current) {
+            setTimeout(() => startRecognition(), 220);
+          }
+          setTimeout(() => {
+            if (!unmountedRef.current) setSubtitle("");
+            resolve();
+          }, 250);
         };
-        setSubtitle(text);
-        window.speechSynthesis.speak(utter);
-      }, 150);
-    });
 
-  // ── Welcome + First Question on voice load ──
+        setTimeout(() => {
+          if (unmountedRef.current) {
+            finish();
+            return;
+          }
+          const utter = new SpeechSynthesisUtterance(text);
+          if (selectedVoice) utter.voice = selectedVoice;
+          utter.rate = 0.96;
+          utter.pitch = 1.02;
+          utter.volume = 1;
+
+          utter.onstart = () => {
+            isAIPlayingRef.current = true;
+            setIsAIPlaying(true);
+            stopRecognition();
+            aiVideoRef.current?.play().catch(() => {});
+          };
+          utter.onend = finish;
+          utter.onerror = finish;
+
+          const estimatedMs = Math.max(4500, text.split(/\s+/).length * 550 + 3000);
+          safetyTimer = setTimeout(finish, estimatedMs);
+
+          setSubtitle(text);
+          isAIPlayingRef.current = true;
+          setIsAIPlaying(true);
+          stopRecognition();
+          window.speechSynthesis.speak(utter);
+        }, 140);
+      }),
+    [selectedVoice, startRecognition, stopRecognition]
+  );
+
+  // ── Welcome + First Question once voices are ready ──
   useEffect(() => {
-    if (!selectedVoice || introSpoken) return;
-    const runIntro = async () => {
+    if (!voicesLoaded || introSpoken) return;
+    const timer = setTimeout(async () => {
       setIntroSpoken(true);
-      // Small pause after everything loads before the AI starts talking.
-      await new Promise((r) => setTimeout(r, 1200));
       await speakText(`Welcome ${userName.split(" ")[0]}! Let's begin your interview.`);
-      await new Promise((r) => setTimeout(r, 900));
-      await speakText(interviewData.question.question);
-    };
-    runIntro();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVoice]);
+      await new Promise((r) => setTimeout(r, 450));
+      await speakText(question?.question);
+    }, 550);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voicesLoaded]);
 
-  // ── Speak question when it changes (not first load) ──
+  // ── Speak subsequent questions ──
   useEffect(() => {
-    if (!introSpoken || !selectedVoice) return;
-    const speak = async () => {
-      await new Promise((r) => setTimeout(r, 900));
-      await speakText(question.question);
-    };
-    speak();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [question]);
-
-  // ── Sync interviewData ──
-  useEffect(() => {
-    setQuestion(interviewData.question);
-    setCurrentIndex(interviewData.currentQuestion);
-    setTimeLeft(interviewData.question.timer || 60);
-  }, [interviewData]);
-
-  // ── Timer reset on question change ──
-  useEffect(() => {
-    setTimeLeft(question.timer || 60);
-    setTimerActive(true);
+    if (!introSpoken || !voicesLoaded) return;
+    const timer = setTimeout(() => {
+      speakText(question?.question);
+    }, 450);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [question]);
 
   // ── Timer countdown ──
@@ -197,81 +534,80 @@ function Step2Interview({ interviewData, user }) {
     return () => clearInterval(t);
   }, [timeLeft, timerActive]);
 
-  // ── Auto-submit when timer hits 0 ──
-  useEffect(() => {
-    if (timeLeft !== 0) return;
-    const autoSubmit = async () => {
-      await speakText("Time is up. Submitting your answer now.");
-      const finalAnswer = answer.trim() || "No answer provided. Time over.";
-
-        setLoading(true);
-        const res = await submitAnswer({ interviewId: interviewData.interviewId, answer: finalAnswer });
-          
-        if (res.completed) {
-          setFeedback(res.feedback);
-          await new Promise((r) => setTimeout(r, 700));
-          await speakText(
-            res.feedback?.feedback ||
-            "Great job! Your interview is complete. Preparing your report now."
-          );
-          setLoading(false);
-          navigate(`/interview/${interviewData.interviewId}/report`);
-          return;
-        }
-
-        setFeedback(res.feedback);
-        await new Promise((r) => setTimeout(r, 700));
-        await speakText(
-          res.feedback?.feedback ||
-          "Noted your answer. Let's move to the next question."
-        );
-
-        setLoading(false);
-        setQuestion(res.question);
-        setCurrentIndex(res.currentQuestion);
-        setAnswer("");
-        setFeedback(null);
-      
-    };
-    autoSubmit();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [timeLeft]);
-
-  // ── Submit ──
-  const submit = async () => {
-    if (!answer.trim()) return;
-   
-      setTimerActive(false); // stop the countdown as soon as the answer is submitted
-      setLoading(true);
-      const res = await submitAnswer({ interviewId: interviewData.interviewId, answer })
-       
-      if (res.completed) {
-        setFeedback(res.feedback);
-        await new Promise((r) => setTimeout(r, 700));
-        await speakText(
-          res.feedback?.feedback ||
-          "Great job! Your interview is complete. Preparing your report now."
-        );
-        setLoading(false);
-        navigate(`/interview/${interviewData.interviewId}/report`);
-        return;
-      }
-
-      setFeedback(res.feedback);
-      await new Promise((r) => setTimeout(r, 700));
-      await speakText(
-        res.feedback?.feedback ||
-        "Noted your answer. Let's move to the next question."
-      );
+  // ── Process Submission Response ──
+  const processResponse = async (res) => {
+    if (!res) {
       setLoading(false);
-      setQuestion(res.question);
-      setCurrentIndex(res.currentQuestion);
-      setAnswer("");
-      setFeedback(null);
-    
+      setTimerActive(true);
+      setSubmitError("Could not submit your answer. Please try again.");
+      return;
+    }
+
+    if (res.completed) {
+      setFeedback({ feedback: "Interview complete! Generating your detailed report..." });
+      await new Promise((r) => setTimeout(r, 400));
+      await speakText("Great job! Your interview is complete. Preparing your report now.");
+      setLoading(false);
+      navigate(`/interview/${interviewData.interviewId}/report`);
+      return;
+    }
+
+    setFeedback(res.feedback);
+    await new Promise((r) => setTimeout(r, 400));
+    await speakText(
+      res.feedback?.feedback || "Noted your answer. Let's move to the next question."
+    );
+
+    setLoading(false);
+    setQuestion(res.question);
+    setCurrentIndex(res.currentQuestion);
+    setTimeLeft(res.question?.timer || 60);
+    setTimerActive(true);
+    setAnswer("");
+    setInterimText("");
+    setFeedback(null);
   };
 
-  // ── Code editor → append to answer ──
+  // ── Auto-submit when timer hits 0 ──
+  useEffect(() => {
+    if (timeLeft !== 0 || loading) return;
+    const autoSubmit = async () => {
+      setTimerActive(false);
+      stopRecognition();
+      await speakText("Time is up. Submitting your answer now.");
+      const combined = [answer.trim(), interimText.trim()].filter(Boolean).join(" ");
+      const finalAnswer = combined || "No answer provided. Time over.";
+
+      setLoading(true);
+      setSubmitError("");
+      const res = await submitAnswer({
+        interviewId: interviewData.interviewId,
+        answer: finalAnswer,
+      });
+      await processResponse(res);
+    };
+    autoSubmit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeLeft]);
+
+  // ── Manual Submit ──
+  const submit = async () => {
+    const combinedAnswer = [answer.trim(), interimText.trim()].filter(Boolean).join(" ");
+    if (!combinedAnswer || loading) return;
+
+    setSubmitError("");
+    setTimerActive(false);
+    stopRecognition();
+    setLoading(true);
+
+    const res = await submitAnswer({
+      interviewId: interviewData.interviewId,
+      answer: combinedAnswer,
+    });
+    await processResponse(res);
+  };
+
+  // ── Code Editor → Append to Answer ──
   const handleCodeSubmit = (code) => {
     setAnswer((prev) => {
       const separator = prev.trim() ? "\n\n--- Code ---\n" : "--- Code ---\n";
@@ -280,18 +616,25 @@ function Step2Interview({ interviewData, user }) {
     setCodeOpen(false);
   };
 
-  // ── Cleanup ──
+  // ── Cleanup on unmount ──
   useEffect(() => {
     return () => {
-      recognitionRef.current?.stop();
-      window.speechSynthesis.cancel();
-      streamRef.current?.getTracks().forEach((t) => t.stop());
+      unmountedRef.current = true;
+      stopRecognition();
+      stopAudioMonitor();
+      window.speechSynthesis?.cancel();
+      camStreamRef.current?.getTracks().forEach((t) => t.stop());
     };
-  }, []);
+  }, [stopAudioMonitor, stopRecognition]);
+
+  const combinedWordCount = [answer.trim(), interimText.trim()]
+    .filter(Boolean)
+    .join(" ")
+    .split(/\s+/)
+    .filter(Boolean).length;
 
   return (
-    <div className="min-h-screen bg-white flex items-center justify-center p-3 sm:p-5">
-
+    <div className="min-h-screen bg-[#07080D] text-white flex flex-col justify-center p-2.5 sm:p-5">
       {/* Code Editor Popup */}
       <CodeEditorPanel
         open={codeOpen}
@@ -300,240 +643,456 @@ function Step2Interview({ interviewData, user }) {
       />
 
       <motion.div
-        initial={{ opacity: 0, y: 20 }}
+        initial={{ opacity: 0, y: 18 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.4 }}
-        className="w-full max-w-5xl bg-[#0E1016] border border-white/10 rounded-2xl sm:rounded-[24px] overflow-hidden shadow-[0_0_60px_rgba(255,255,255,.03)] grid lg:grid-cols-[36%_64%]"
+        transition={{ duration: 0.35 }}
+        className="mx-auto w-full max-w-6xl rounded-3xl bg-[#0D1018] border border-white/10 shadow-[0_24px_80px_rgba(0,0,0,0.65)] overflow-hidden"
       >
-
-        {/* ── LEFT: AI Video + User Camera + Controls ── */}
-        <div className="flex flex-col border-b lg:border-b-0 lg:border-r border-white/8 p-4 sm:p-5 gap-3">
-
-          {/* AI Video */}
-          <div className="relative rounded-xl overflow-hidden bg-black aspect-video">
-            <video
-              ref={aiVideoRef}
-              src={videoSource}
-              muted
-              playsInline
-              preload="auto"
-              loop
-              className="w-full h-full object-cover"
-            />
-            {isAIPlaying && (
-              <div className="absolute bottom-2 left-2 flex items-center gap-1.5 bg-black/60 backdrop-blur-sm rounded-full px-2.5 py-1">
-                <div className="flex gap-0.5 items-end h-3">
-                  {[1,2,3].map(i => (
-                    <motion.div
-                      key={i}
-                      className="w-0.5 bg-white rounded-full"
-                      animate={{ height: ["4px","12px","4px"] }}
-                      transition={{ duration: 0.6, repeat: Infinity, delay: i * 0.15 }}
-                    />
-                  ))}
-                </div>
-                <span className="text-[10px] text-white/80">AI Speaking</span>
-              </div>
+        {/* ── TOP STUDIO BAR ── */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-white/8 bg-white/[0.02]">
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="text-sm font-bold tracking-tight text-white">
+                FirstHire.AI Studio
+              </span>
+            </div>
+            {interviewData.role && (
+              <span className="hidden sm:inline-flex items-center rounded-full bg-white/6 border border-white/10 px-2.5 py-0.5 text-[11px] text-white/70">
+                {interviewData.type === "hr" ? "HR" : "Technical"} · {interviewData.role}
+              </span>
             )}
           </div>
 
-          {/* Reserved Subtitle Space */}
-          <div className="min-h-[52px] flex items-center">
-            <AnimatePresence>
-              {subtitle && (
-                <motion.div
-                  initial={{ opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0 }}
-                  className="w-full rounded-xl bg-white/5 border border-white/8 px-3 py-2"
-                >
-                  <p className="text-xs text-white/65 leading-relaxed text-center">{subtitle}</p>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-
-          {/* User Camera / Initial Box */}
-          <div className="relative rounded-xl overflow-hidden bg-[#17181E] border border-white/8 aspect-video flex items-center justify-center">
-            {cameraOn ? (
-              <>
-                <video
-                  ref={userVideoRef}
-                  autoPlay
-                  muted
-                  playsInline
-                  className="w-full h-full object-cover scale-x-[-1]"
-                />
-                <div className="absolute top-2 left-2 bg-black/60 backdrop-blur-sm rounded-full px-2 py-0.5">
-                  <span className="text-[10px] text-white/70">You</span>
-                </div>
-              </>
-            ) : (
-              <div className="flex flex-col items-center gap-2">
-                <div className="w-14 h-14 rounded-full bg-white/10 border border-white/15 flex items-center justify-center">
-                  <span className="text-2xl font-bold text-white">{userInitial}</span>
-                </div>
-                <span className="text-xs text-white/35">{userName.split(" ")[0]}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Controls */}
-          <div className="flex flex-col items-center gap-1.5 pt-1">
-            <div className="flex items-center justify-center gap-3">
-              <motion.button
-                whileHover={{ scale: 1.08 }} whileTap={{ scale: 0.93 }}
-                onClick={toggleMic}
-                title={micOn ? "Mute mic" : "Unmute mic"}
-                className={`w-10 h-10 rounded-xl flex items-center justify-center border transition-all ${
-                  micVisualOn ? "bg-white/10 border-white/15 text-white" : "bg-red-500/20 border-red-500/30 text-red-400"
-                }`}
-              >
-                {micVisualOn ? <FiMic size={15} /> : <FiMicOff size={15} />}
-              </motion.button>
-
-              <motion.button
-                whileHover={{ scale: 1.08 }} whileTap={{ scale: 0.93 }}
-                onClick={toggleCamera}
-                title={cameraOn ? "Turn off camera" : "Turn on camera"}
-                className={`w-10 h-10 rounded-xl flex items-center justify-center border transition-all ${
-                  cameraOn ? "bg-white/10 border-white/15 text-white" : "bg-white/5 border-white/10 text-white/45 hover:text-white/70"
-                }`}
-              >
-                {cameraOn ? <FiCamera size={15} /> : <FiCameraOff size={15} />}
-              </motion.button>
-
-              <motion.button
-                whileHover={{ scale: 1.08 }} whileTap={{ scale: 0.93 }}
-                onClick={() => setCodeOpen(true)}
-                title="Open code editor"
-                className="w-10 h-10 rounded-xl flex items-center justify-center border bg-white/5 border-white/10 text-white/45 hover:text-white/70 hover:border-white/20 transition-all"
-              >
-                <FiCode size={15} />
-              </motion.button>
-            </div>
-
-            {/* Indicator: mic on but paused because AI is speaking — reserved space so layout doesn't jump */}
-            <div className="min-h-[14px] flex items-center justify-center">
-              {micOn && isAIPlaying && (
-                <span className="text-[10px] text-red-400/80">Mic paused — AI is speaking</span>
-              )}
-            </div>
-
-            {/* Hint: code editor usage */}
-            <span className="text-[10px] text-white/35 text-center">
-              Coding question? Use <FiCode size={9} className="inline -mt-0.5" /> to write &amp; add code
+          {/* Center Progress */}
+          <div className="flex items-center gap-3 flex-1 max-w-xs">
+            <span className="text-[11px] font-medium text-white/50 whitespace-nowrap">
+              Q {currentIndex + 1} / {interviewData.totalQuestions}
             </span>
-          </div>
-
-        </div>
-
-        {/* ── RIGHT: Question + Answer ── */}
-        <div className="flex flex-col p-4 sm:p-6">
-
-          {/* Header with timer on top right */}
-          <div className="flex items-start justify-between mb-4">
-            <div>
-              <h2 className="text-base sm:text-lg font-semibold text-white">AI Interview</h2>
-              <div className="flex items-center gap-2 text-zinc-500 text-xs mt-0.5">
-                <FiClock size={11} />
-                <span>{question?.difficulty}</span>
-              </div>
-            </div>
-
-            {/* Timer — top right */}
-            <div className="flex flex-col items-end gap-1.5 min-w-[110px]">
-              <Timer timeLeft={timeLeft} totalTime={question?.timer || 60} />
-            </div>
-          </div>
-
-          {/* Question Card */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            key={question?.question}
-            className="relative overflow-hidden rounded-xl bg-[#17181E] border border-white/8 p-4 sm:p-5 mb-4"
-          >
-            <div className="absolute inset-0 bg-gradient-to-br from-white/[0.04] via-transparent to-transparent pointer-events-none" />
-            <div className="relative flex items-center gap-2.5 mb-3">
-              <div className="w-8 h-8 rounded-lg bg-white text-black flex items-center justify-center shrink-0">
-                <FiMessageSquare size={14} />
-              </div>
-              <p className="text-xs text-zinc-500">Question {currentIndex + 1}</p>
-            </div>
-            <p className="relative text-white text-sm sm:text-base leading-7">{question.question}</p>
-          </motion.div>
-
-          {/* Progress — above answer input box */}
-          <div className="mb-3">
-            <div className="flex justify-between text-[10px] text-white/35 mb-1">
-              <span>Progress</span>
-              <span>{currentIndex + 1}/{interviewData.totalQuestions}</span>
-            </div>
-            <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
+            <div className="h-1.5 flex-1 rounded-full bg-white/10 overflow-hidden">
               <div
-                className="h-full bg-white rounded-full transition-all duration-500"
+                className="h-full rounded-full bg-gradient-to-r from-violet-400 to-emerald-400 transition-all duration-500"
                 style={{ width: `${progress}%` }}
               />
             </div>
           </div>
 
-          {/* Answer */}
-          <div className="flex-1 flex flex-col min-h-0">
-            <label className="text-xs font-medium text-zinc-400 mb-1.5">Your Answer</label>
+          {/* Right Timer */}
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`hidden sm:inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium capitalize ${difficultyClass}`}
+            >
+              {question?.difficulty || "Medium"}
+            </span>
+            <Timer timeLeft={timeLeft} totalTime={question?.timer || 60} />
+          </div>
+        </div>
+
+        {/* ── MAIN WORKSPACE ── */}
+        <div className="grid lg:grid-cols-[360px_1fr]">
+          {/* ── LEFT STAGE: AI + Candidate + Voice Controls ── */}
+          <div className="flex flex-col gap-3.5 p-4 sm:p-5 border-b lg:border-b-0 lg:border-r border-white/8 bg-[#0A0C12]">
+            {/* AI Interviewer Card */}
+            <div
+              className={`relative rounded-2xl overflow-hidden bg-black aspect-video border transition-all duration-300 ${
+                isAIPlaying
+                  ? "border-violet-400/60 shadow-[0_0_28px_rgba(139,92,246,0.28)]"
+                  : "border-white/10"
+              }`}
+            >
+              <video
+                ref={aiVideoRef}
+                src={videoSource}
+                muted
+                playsInline
+                preload="auto"
+                loop
+                className="w-full h-full object-cover"
+              />
+
+              {/* Top Overlay Controls */}
+              <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-black/65 backdrop-blur-md border border-white/10 px-2.5 py-1 text-[10px] font-medium text-white/85">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isAIPlaying
+                        ? "bg-violet-400 animate-ping"
+                        : isListening
+                        ? "bg-emerald-400 animate-pulse"
+                        : "bg-white/40"
+                    }`}
+                  />
+                  {isAIPlaying
+                    ? "AI Speaking"
+                    : isListening
+                    ? "AI Listening"
+                    : "AI Interviewer"}
+                </span>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleVoiceGenderToggle}
+                    title="Switch AI interviewer voice"
+                    className="rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/10 px-2 py-1 text-[10px] text-white/80 transition capitalize"
+                  >
+                    {voiceGender}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => speakText(question?.question)}
+                    title="Replay question audio"
+                    className="w-6 h-6 rounded-full bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/10 flex items-center justify-center text-white/80 transition"
+                  >
+                    <FiVolume2 size={11} />
+                  </button>
+                </div>
+              </div>
+
+              {/* AI Waveform Pill */}
+              {isAIPlaying && (
+                <div className="absolute bottom-2.5 left-2.5 flex items-center gap-1.5 bg-black/70 backdrop-blur-md border border-white/10 rounded-full px-2.5 py-1">
+                  <div className="flex gap-0.5 items-end h-3">
+                    {[1, 2, 3, 4].map((i) => (
+                      <motion.div
+                        key={i}
+                        className="w-0.5 bg-violet-400 rounded-full"
+                        animate={{ height: ["4px", "12px", "4px"] }}
+                        transition={{ duration: 0.55, repeat: Infinity, delay: i * 0.12 }}
+                      />
+                    ))}
+                  </div>
+                  <span className="text-[10px] text-white/85">Speaking…</span>
+                </div>
+              )}
+            </div>
+
+            {/* Live AI Captions */}
+            <AnimatePresence mode="wait">
+              {subtitle ? (
+                <motion.div
+                  key="sub"
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  className="rounded-xl bg-violet-500/10 border border-violet-400/20 px-3 py-2"
+                >
+                  <p className="text-[11px] text-violet-100/85 leading-relaxed text-center line-clamp-3">
+                    {subtitle}
+                  </p>
+                </motion.div>
+              ) : (
+                <div className="rounded-xl bg-white/[0.03] border border-white/6 px-3 py-2 text-center">
+                  <p className="text-[11px] text-white/40">
+                    {isListening
+                      ? "Mic is live — speak clearly, your words appear automatically."
+                      : micOn && isAIPlaying
+                      ? "Mic paused while AI speaks…"
+                      : "Mic muted — unmute or type your answer."}
+                  </p>
+                </div>
+              )}
+            </AnimatePresence>
+
+            {/* Candidate Camera / Avatar Card */}
+            <div
+              className={`relative rounded-2xl overflow-hidden bg-[#131620] border aspect-video flex items-center justify-center transition-all ${
+                isListening && micLevel > 12
+                  ? "border-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.18)]"
+                  : "border-white/10"
+              }`}
+            >
+              {cameraOn ? (
+                <>
+                  <video
+                    ref={userVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover scale-x-[-1]"
+                  />
+                  <div className="absolute top-2.5 left-2.5 bg-black/65 backdrop-blur-md rounded-full px-2.5 py-0.5 border border-white/10">
+                    <span className="text-[10px] text-white/80">You</span>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-center gap-2">
+                  <div className="w-14 h-14 rounded-full bg-gradient-to-br from-white/15 to-white/5 border border-white/15 flex items-center justify-center">
+                    <span className="text-xl font-bold text-white">{userInitial}</span>
+                  </div>
+                  <span className="text-xs text-white/50">{userName.split(" ")[0]}</span>
+                </div>
+              )}
+
+              {/* Live Voice Input Level Bars */}
+              <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 rounded-full bg-black/65 backdrop-blur-md border border-white/10 px-2.5 py-1">
+                {micOn && !isAIPlaying ? (
+                  <>
+                    {[0.3, 0.55, 0.8, 0.55, 0.3].map((mult, idx) => {
+                      const h = Math.max(3, Math.round((micLevel / 100) * 14 * mult + 3));
+                      return (
+                        <span
+                          key={idx}
+                          className="w-0.5 rounded-full bg-emerald-400 transition-all duration-75"
+                          style={{ height: `${h}px` }}
+                        />
+                      );
+                    })}
+                    <span className="ml-1 text-[9px] text-emerald-300 font-medium">LIVE</span>
+                  </>
+                ) : (
+                  <span className="text-[9px] text-white/45">
+                    {isAIPlaying ? "PAUSED" : "MUTED"}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Control Dock */}
+            <div className="flex flex-col gap-2 pt-1">
+              <div className="flex items-center justify-center gap-2.5">
+                <motion.button
+                  type="button"
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.95 }}
+                  onClick={toggleMic}
+                  disabled={!speechSupported}
+                  title={micOn ? "Mute microphone" : "Unmute microphone"}
+                  className={`h-10 px-3.5 rounded-xl flex items-center gap-2 border text-xs font-medium transition-all disabled:opacity-40 ${
+                    micOn && !isAIPlaying
+                      ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                      : micOn && isAIPlaying
+                      ? "bg-amber-500/15 border-amber-400/30 text-amber-300"
+                      : "bg-rose-500/15 border-rose-500/35 text-rose-300"
+                  }`}
+                >
+                  {micOn ? <FiMic size={14} /> : <FiMicOff size={14} />}
+                  <span>{micOn ? (isAIPlaying ? "Paused" : "Mic On") : "Muted"}</span>
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.95 }}
+                  onClick={toggleCamera}
+                  title={cameraOn ? "Turn off camera" : "Turn on camera"}
+                  className={`w-10 h-10 rounded-xl flex items-center justify-center border transition-all ${
+                    cameraOn
+                      ? "bg-white/15 border-white/25 text-white"
+                      : "bg-white/5 border-white/10 text-white/50 hover:text-white"
+                  }`}
+                >
+                  {cameraOn ? <FiCamera size={15} /> : <FiCameraOff size={15} />}
+                </motion.button>
+
+                <motion.button
+                  type="button"
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.95 }}
+                  onClick={() => setCodeOpen(true)}
+                  title="Open code editor"
+                  className="h-10 px-3 rounded-xl flex items-center gap-1.5 border bg-white/5 border-white/10 text-white/70 hover:text-white hover:border-white/25 text-xs transition-all"
+                >
+                  <FiCode size={14} />
+                  <span>Code</span>
+                </motion.button>
+              </div>
+
+              {/* Speech Accent / Language + Manual Restart */}
+              <div className="flex items-center justify-between px-1 text-[10px] text-white/45">
+                <div className="flex items-center gap-1.5">
+                  <FiSliders size={10} />
+                  <span>Speech:</span>
+                  {["en-IN", "en-US"].map((lang) => (
+                    <button
+                      key={lang}
+                      type="button"
+                      onClick={() => handleLanguageChange(lang)}
+                      className={`px-1.5 py-0.5 rounded border transition ${
+                        speechLang === lang
+                          ? "bg-white/15 border-white/25 text-white"
+                          : "border-transparent text-white/45 hover:text-white/80"
+                      }`}
+                    >
+                      {lang === "en-IN" ? "IN" : "US"}
+                    </button>
+                  ))}
+                </div>
+
+                {micOn && speechSupported && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopRecognition();
+                      setTimeout(() => startRecognition(), 180);
+                    }}
+                    className="flex items-center gap-1 text-white/55 hover:text-white transition"
+                    title="Restart speech recognition"
+                  >
+                    <FiRefreshCw size={10} />
+                    <span>Reconnect Mic</span>
+                  </button>
+                )}
+              </div>
+
+              {speechError && (
+                <div className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <FiAlertTriangle size={13} className="shrink-0 mt-0.5" />
+                  <span>{speechError}</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* ── RIGHT STAGE: Question + Live Transcript + Answer ── */}
+          <div className="flex flex-col p-4 sm:p-6">
+            {/* Question Card */}
+            <motion.div
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              key={question?.question}
+              className="relative overflow-hidden rounded-2xl bg-[#141824] border border-white/10 p-4 sm:p-5 mb-4"
+            >
+              <div className="flex items-center justify-between mb-2.5">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-7 h-7 rounded-lg bg-white text-black flex items-center justify-center shrink-0">
+                    <FiMessageSquare size={13} />
+                  </div>
+                  <span className="text-xs font-semibold text-white/60 uppercase tracking-wider">
+                    Question {currentIndex + 1}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => speakText(question?.question)}
+                  className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-white/70 hover:text-white hover:border-white/25 transition"
+                >
+                  <FiVolume2 size={12} />
+                  <span>Read Aloud</span>
+                </button>
+              </div>
+              <p className="text-white text-sm sm:text-base leading-7 font-medium">
+                {question?.question}
+              </p>
+            </motion.div>
+
+            {/* Answer Header + Live Interim Speech Strip */}
+            <div className="flex items-center justify-between mb-1.5">
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-semibold text-white/75">Your Answer</label>
+                {isListening && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-400/25 px-2 py-0.5 text-[10px] text-emerald-300">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                    Listening ({speechLang})
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="text-[11px] text-white/40">{combinedWordCount} words</span>
+                {answer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAnswer("");
+                      setInterimText("");
+                    }}
+                    className="flex items-center gap-1 text-[11px] text-white/45 hover:text-rose-400 transition"
+                  >
+                    <FiTrash2 size={11} />
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Live Speech Preview */}
+            {interimText && (
+              <div className="mb-2 rounded-xl border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 flex items-center gap-2">
+                <FiMic size={12} className="shrink-0 animate-pulse" />
+                <span className="italic truncate">Hearing: &ldquo;{interimText}&rdquo;</span>
+              </div>
+            )}
+
+            {/* Answer Textarea */}
             <textarea
               value={answer}
               onChange={(e) => setAnswer(e.target.value)}
-              onKeyDown={(e) => { if (e.ctrlKey && e.key === "Enter") submitAnswer(); }}
-              rows={5}
-              placeholder="Write your answer here… or speak if mic is on"
-              className="flex-1 w-full rounded-xl bg-[#17181E] border border-white/8 p-4 text-sm text-white outline-none resize-none focus:border-white/25 transition placeholder-white/20"
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  submit();
+                }
+              }}
+              rows={7}
+              placeholder={
+                micOn
+                  ? "Speak into your microphone (your speech will type here automatically) or type directly..."
+                  : "Type your answer here..."
+              }
+              className="flex-1 min-h-[170px] w-full rounded-2xl bg-[#131620] border border-white/10 p-4 text-sm text-white leading-relaxed outline-none resize-none focus:border-violet-400/50 transition placeholder-white/25"
             />
-          </div>
 
-          {/* Feedback — reserved space so the bottom bar doesn't jump */}
-          <div className="mt-3 min-h-[0px]">
+            {submitError && (
+              <div className="mt-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {submitError}
+              </div>
+            )}
+
+            {/* Feedback Panel */}
             <AnimatePresence>
               {feedback && (
                 <motion.div
                   initial={{ opacity: 0, y: 6 }}
                   animate={{ opacity: 1, y: 0 }}
                   exit={{ opacity: 0 }}
-                  className="rounded-xl border border-green-500/20 bg-green-500/5 p-4 max-h-40 overflow-y-auto"
+                  className="mt-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4 max-h-36 overflow-y-auto"
                 >
-                  <p className="text-xs uppercase tracking-widest text-green-400 mb-2">AI Feedback</p>
-                  <p className="text-sm text-zinc-300 leading-6">{feedback.feedback}</p>
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-widest text-emerald-300 mb-1.5">
+                    <FiCheckCircle size={12} />
+                    <span>AI Feedback</span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-white/85 leading-relaxed">
+                    {feedback.feedback}
+                  </p>
                 </motion.div>
               )}
             </AnimatePresence>
+
+            {/* Bottom Submit Bar */}
+            <div className="flex items-center justify-between mt-4 pt-3.5 border-t border-white/8">
+              <div className="hidden sm:flex items-center gap-2 text-xs text-white/40">
+                <FiClock size={12} />
+                <span>
+                  Press{" "}
+                  <kbd className="mx-1 rounded bg-white/10 px-1.5 py-0.5 text-white text-[10px]">
+                    Ctrl+Enter
+                  </kbd>
+                  to submit
+                </span>
+              </div>
+
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.02 }}
+                whileTap={{ scale: 0.98 }}
+                disabled={loading || (!answer.trim() && !interimText.trim())}
+                onClick={submit}
+                className="ml-auto h-10 min-w-[165px] justify-center px-5 rounded-xl bg-white text-black text-sm font-semibold flex items-center gap-2 disabled:opacity-40 hover:bg-white/90 transition shadow-sm"
+              >
+                {loading ? (
+                  <>
+                    <div className="w-3.5 h-3.5 rounded-full border-2 border-black border-t-transparent animate-spin" />
+                    Evaluating…
+                  </>
+                ) : (
+                  <>
+                    Submit Answer <FiArrowRight size={15} />
+                  </>
+                )}
+              </motion.button>
+            </div>
           </div>
-
-          {/* Bottom */}
-          <div className="flex items-center justify-between mt-4 pt-3 border-t border-white/8">
-            <span className="text-xs text-zinc-600 hidden sm:block">
-              Press{" "}
-              <kbd className="mx-1 rounded bg-white/10 px-1.5 py-0.5 text-white text-[10px]">Ctrl+Enter</kbd>
-              to submit
-            </span>
-
-            <motion.button
-              whileHover={{ scale: 1.02 }}
-              whileTap={{ scale: 0.98 }}
-              disabled={loading || !answer.trim()}
-              onClick={submit}
-              className="ml-auto h-10 min-w-[150px] justify-center px-5 rounded-xl bg-white text-black text-sm font-semibold flex items-center gap-2 disabled:opacity-40 transition"
-            >
-              {loading ? (
-                <>
-                  <div className="w-3.5 h-3.5 rounded-full border-2 border-black border-t-transparent animate-spin" />
-                  Submitting…
-                </>
-              ) : (
-                <>Submit Answer <FiArrowRight size={15} /></>
-              )}
-            </motion.button>
-          </div>
-
         </div>
       </motion.div>
     </div>
