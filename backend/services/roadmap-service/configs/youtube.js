@@ -4,9 +4,18 @@ import axios from "axios";
 
 const BASE_URL = "https://www.googleapis.com/youtube/v3/search";
 
-const searchVideo = async (topic) => {
-  try {
+const fallbackYoutubeSearch = (topic) => ({
+  title: `${topic} tutorial`,
+  channel: "YouTube Search",
+  url: `https://www.youtube.com/results?search_query=${encodeURIComponent(`${topic} tutorial`)}`,
+});
 
+const searchVideo = async (topic) => {
+  if (!process.env.YOUTUBE_API_KEY) {
+    return fallbackYoutubeSearch(topic);
+  }
+
+  try {
     // 1. Search Virtual Code first
     let query = `Virtual Code ${topic}`;
 
@@ -20,13 +29,11 @@ const searchVideo = async (topic) => {
       },
     });
 
-    // If Virtual Code has a result
-    if (data.items.length > 0) {
+    if (data?.items?.length > 0) {
       const video = data.items[0];
-
       if (
-        video.snippet.channelTitle
-          .toLowerCase()
+        video?.snippet?.channelTitle
+          ?.toLowerCase()
           .includes("virtual code")
       ) {
         return {
@@ -50,26 +57,19 @@ const searchVideo = async (topic) => {
       },
     }));
 
-    if (data.items.length > 0) {
-
+    if (data?.items?.length > 0) {
       const video = data.items[0];
-
       return {
         title: video.snippet.title,
         channel: video.snippet.channelTitle,
         url: `https://www.youtube.com/watch?v=${video.id.videoId}`,
       };
-
     }
 
-    return null;
-
+    return fallbackYoutubeSearch(topic);
   } catch (error) {
-
-    console.log(error);
-
-    return null;
-
+    console.log(error?.message || error);
+    return fallbackYoutubeSearch(topic);
   }
 };
 

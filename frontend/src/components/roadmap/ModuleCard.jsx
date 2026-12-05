@@ -1,20 +1,42 @@
 import { useState } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import {
-  FiClock, FiChevronDown, FiChevronUp,
-  FiYoutube, FiBookOpen,
+  FiClock,
+  FiChevronDown,
+  FiChevronUp,
+  FiYoutube,
+  FiBookOpen,
 } from "react-icons/fi";
 
 const difficultyColor = { Easy: "#34d399", Medium: "#a78bfa", Hard: "#f87171" };
 
 const statusStyle = {
-  Completed:   "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
+  Completed: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
   "In Progress": "bg-violet-500/20 text-violet-400 border-violet-500/30",
-  Pending:     "bg-white/5 text-white/35 border-white/10",
+  Pending: "bg-white/5 text-white/35 border-white/10",
+};
+
+const resolveExternalUrl = (url, fallbackUrl) => {
+  if (typeof url === "string") {
+    const trimmed = url.trim();
+    if (/^https?:\/\/\S+/i.test(trimmed)) return trimmed;
+    if (/^www\.\S+/i.test(trimmed)) return `https://${trimmed}`;
+  }
+  return fallbackUrl;
 };
 
 export default function ModuleCard({ mod, index }) {
   const [open, setOpen] = useState(false);
+
+  const youtubeUrl = resolveExternalUrl(
+    mod.youtube,
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(`${mod.title} tutorial`)}`
+  );
+
+  const articleUrl = resolveExternalUrl(
+    mod.article,
+    `https://www.google.com/search?q=${encodeURIComponent(`${mod.title} official documentation guide`)}`
+  );
 
   return (
     <motion.div
@@ -48,13 +70,17 @@ export default function ModuleCard({ mod, index }) {
           <span className={`text-xs px-2 py-0.5 rounded-full border ${statusStyle[mod.status]}`}>
             {mod.status}
           </span>
-          <span className="text-xs font-medium hidden sm:block" style={{ color: difficultyColor[mod.difficulty] }}>
+          <span
+            className="text-xs font-medium hidden sm:block"
+            style={{ color: difficultyColor[mod.difficulty] }}
+          >
             {mod.difficulty}
           </span>
-          {open
-            ? <FiChevronUp size={14} className="text-white/30" />
-            : <FiChevronDown size={14} className="text-white/30" />
-          }
+          {open ? (
+            <FiChevronUp size={14} className="text-white/30" />
+          ) : (
+            <FiChevronDown size={14} className="text-white/30" />
+          )}
         </div>
       </div>
 
@@ -70,22 +96,28 @@ export default function ModuleCard({ mod, index }) {
             <div className="relative px-4 pb-4 pt-0 border-t border-white/8">
               <p className="text-xs text-white/45 mt-3 mb-3 leading-relaxed">{mod.description}</p>
               <div className="flex gap-2 flex-wrap">
-                <a href={mod.youtube} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
-                  <motion.button
-                    whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }}
-                    className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-red-500/25 text-red-400 bg-red-500/10 hover:bg-red-500/20 transition-colors"
-                  >
-                    <FiYoutube size={12} /> Watch Tutorial
-                  </motion.button>
-                </a>
-                <a href={mod.article} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
-                  <motion.button
-                    whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }}
-                    className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-white/10 text-white/45 bg-white/5 hover:bg-white/10 transition-colors"
-                  >
-                    <FiBookOpen size={12} /> Read Article
-                  </motion.button>
-                </a>
+                <motion.a
+                  href={youtubeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  whileHover={{ scale: 1.03 }}
+                  whileTap={{ scale: 0.97 }}
+                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-red-500/25 text-red-400 bg-red-500/10 hover:bg-red-500/20 transition-colors"
+                >
+                  <FiYoutube size={12} /> Watch Tutorial
+                </motion.a>
+                <motion.a
+                  href={articleUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  whileHover={{ scale: 1.03 }}
+                  whileTap={{ scale: 0.97 }}
+                  className="inline-flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border border-white/15 text-white/75 bg-white/5 hover:bg-white/10 hover:text-white transition-colors"
+                >
+                  <FiBookOpen size={12} /> Read Article
+                </motion.a>
               </div>
             </div>
           </motion.div>
