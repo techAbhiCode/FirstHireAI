@@ -21,7 +21,7 @@ import Timer from "./Timer";
 import maleVideo from "../../assets/male-ai.mp4";
 import femaleVideo from "../../assets/female-ai.mp4";
 import CodeEditorPanel from "./CodeEditorPanel";
-import { submitAnswer } from "../../api/interview.api";
+import { submitAnswer, transcribeAudio } from "../../api/interview.api";
 
 const DIFFICULTY_STYLES = {
   easy: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
@@ -32,6 +32,19 @@ const DIFFICULTY_STYLES = {
 const hasSpeechRecognitionApi = () =>
   typeof window !== "undefined" &&
   Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+const hasMediaRecorderApi = () =>
+  typeof window !== "undefined" &&
+  typeof MediaRecorder !== "undefined" &&
+  Boolean(navigator.mediaDevices?.getUserMedia);
+
+const blobToBase64 = (blob) =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => resolve(String(reader.result || ""));
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
 
 function Step2Interview({ interviewData, user }) {
   const navigate = useNavigate();
@@ -48,13 +61,22 @@ function Step2Interview({ interviewData, user }) {
   const [timerActive, setTimerActive] = useState(true);
 
   // ── Media & Speech UI State ──
-  const [speechSupported] = useState(hasSpeechRecognitionApi);
-  const [micOn, setMicOn] = useState(hasSpeechRecognitionApi);
+  const [speechSupported] = useState(
+    () => hasSpeechRecognitionApi() || hasMediaRecorderApi()
+  );
+  // Start in cloud mode immediately if SpeechRecognition is missing; Brave auto-switches on Brave/network error
+  const [sttMode, setSttMode] = useState(() =>
+    hasSpeechRecognitionApi() ? "browser" : "cloud"
+  );
+  const [micOn, setMicOn] = useState(
+    () => hasSpeechRecognitionApi() || hasMediaRecorderApi()
+  );
   const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const [speechError, setSpeechError] = useState(() =>
-    hasSpeechRecognitionApi()
+    hasSpeechRecognitionApi() || hasMediaRecorderApi()
       ? ""
-      : "Voice typing requires Chrome or Edge. You can type your answer below."
+      : "Voice recording is unavailable in this browser. Type your answer below."
   );
   const [speechLang, setSpeechLang] = useState("en-IN");
   const [micLevel, setMicLevel] = useState(0);
@@ -78,18 +100,32 @@ function Step2Interview({ interviewData, user }) {
   const recognitionRef = useRef(null);
   const recognitionActiveRef = useRef(false);
   const restartTimerRef = useRef(null);
-  const startRecognitionRef = useRef(null);
+  const startListeningRef = useRef(null);
+
+  // Cloud MediaRecorder / VAD refs
+  const mediaRecorderRef = useRef(null);
+  const recorderChunksRef = useRef([]);
+  const segmentStartRef = useRef(0);
+  const lastSpeechAtRef = useRef(0);
+  const spokeInSegmentRef = useRef(false);
+  const discardSegmentRef = useRef(false);
+  const vadIntervalRef = useRef(null);
 
   const camStreamRef = useRef(null);
   const audioStreamRef = useRef(null);
   const audioCtxRef = useRef(null);
   const rafRef = useRef(null);
 
+  const sttModeRef = useRef(sttMode);
   const micOnRef = useRef(micOn);
   const isAIPlayingRef = useRef(isAIPlaying);
   const loadingRef = useRef(loading);
   const speechLangRef = useRef(speechLang);
   const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    sttModeRef.current = sttMode;
+  }, [sttMode]);
 
   useEffect(() => {
     micOnRef.current = micOn;
@@ -107,6 +143,27 @@ function Step2Interview({ interviewData, user }) {
     speechLangRef.current = speechLang;
   }, [speechLang]);
 
+  // Detect Brave browser upfront (Brave blocks Google's Web Speech cloud service)
+  useEffect(() => {
+    let active = true;
+    const detectBrave = async () => {
+      try {
+        if (navigator.brave && (await navigator.brave.isBrave())) {
+          if (active && hasMediaRecorderApi()) {
+            sttModeRef.current = "cloud";
+            setSttMode("cloud");
+          }
+        }
+      } catch (err) {
+        console.debug("Brave check ignored:", err);
+      }
+    };
+    detectBrave();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const videoSource = voiceGender === "male" ? maleVideo : femaleVideo;
   const userName = user?.name || "Candidate";
   const userInitial = userName.charAt(0).toUpperCase();
@@ -115,7 +172,7 @@ function Step2Interview({ interviewData, user }) {
   const difficultyClass =
     DIFFICULTY_STYLES[difficultyKey] || "bg-white/10 text-white/75 border-white/15";
 
-  // ── Audio Level Monitor ──
+  // ── Audio Level Monitor + VAD activity tracker ──
   const stopAudioMonitor = useCallback(() => {
     if (rafRef.current) {
       cancelAnimationFrame(rafRef.current);
@@ -168,8 +225,12 @@ function Step2Interview({ interviewData, user }) {
           analyser.getByteFrequencyData(data);
           let sum = 0;
           for (let i = 0; i < data.length; i++) sum += data[i];
-          const avg = sum / data.length;
-          setMicLevel(Math.min(100, Math.round((avg / 90) * 100)));
+          const level = Math.min(100, Math.round(((sum / data.length) / 90) * 100));
+          setMicLevel(level);
+          if (level > 7) {
+            spokeInSegmentRef.current = true;
+            lastSpeechAtRef.current = Date.now();
+          }
           rafRef.current = requestAnimationFrame(tick);
         };
         tick();
@@ -188,7 +249,152 @@ function Step2Interview({ interviewData, user }) {
     }
   }, []);
 
-  // ── SpeechRecognition Start / Stop Helpers ──
+  // ── Cloud MediaRecorder Helpers (Brave / Firefox / Fallback) ──
+  const clearVadInterval = () => {
+    if (vadIntervalRef.current) {
+      clearInterval(vadIntervalRef.current);
+      vadIntervalRef.current = null;
+    }
+  };
+
+  const stopCloudRecorder = useCallback((discard = true) => {
+    clearVadInterval();
+    discardSegmentRef.current = discard;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      try {
+        rec.stop();
+      } catch (err) {
+        console.debug("MediaRecorder stop ignored:", err);
+      }
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  const startCloudRecorder = useCallback(async () => {
+    if (unmountedRef.current) return;
+    if (!micOnRef.current || isAIPlayingRef.current || loadingRef.current) return;
+    if (!hasMediaRecorderApi()) {
+      setSpeechError("Audio recording is unavailable in this browser.");
+      return;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      return;
+    }
+
+    const ok = await startAudioMonitor();
+    if (!ok || !audioStreamRef.current) return;
+    if (!micOnRef.current || isAIPlayingRef.current || loadingRef.current) return;
+
+    const preferredTypes = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/mp4",
+      "audio/ogg;codecs=opus",
+    ];
+    const mimeType =
+      preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+
+    try {
+      const recorder = mimeType
+        ? new MediaRecorder(audioStreamRef.current, { mimeType })
+        : new MediaRecorder(audioStreamRef.current);
+
+      recorderChunksRef.current = [];
+      spokeInSegmentRef.current = false;
+      discardSegmentRef.current = false;
+      segmentStartRef.current = Date.now();
+      lastSpeechAtRef.current = 0;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          recorderChunksRef.current.push(e.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        clearVadInterval();
+        const shouldDiscard = discardSegmentRef.current;
+        const hadSpeech = spokeInSegmentRef.current;
+        const chunks = recorderChunksRef.current;
+        const finalMime = recorder.mimeType || mimeType || "audio/webm";
+
+        mediaRecorderRef.current = null;
+
+        if (!shouldDiscard && hadSpeech && chunks.length > 0) {
+          const blob = new Blob(chunks, { type: finalMime });
+          if (blob.size > 800) {
+            try {
+              setIsTranscribing(true);
+              const audioBase64 = await blobToBase64(blob);
+              const res = await transcribeAudio({
+                audioBase64,
+                mimeType: finalMime,
+                language: speechLangRef.current,
+              });
+              const text = res?.text?.trim();
+              if (text && !unmountedRef.current) {
+                setAnswer((prev) => {
+                  const trimmed = prev.trimEnd();
+                  return trimmed ? `${trimmed} ${text}` : text;
+                });
+                setSpeechError("");
+              }
+            } catch (err) {
+              console.debug("Transcription error:", err);
+            } finally {
+              if (!unmountedRef.current) setIsTranscribing(false);
+            }
+          }
+        }
+
+        // Start next recording window automatically if still listening
+        if (
+          !unmountedRef.current &&
+          sttModeRef.current === "cloud" &&
+          micOnRef.current &&
+          !isAIPlayingRef.current &&
+          !loadingRef.current
+        ) {
+          setTimeout(() => startListeningRef.current?.(), 120);
+        } else if (!unmountedRef.current) {
+          setIsListening(false);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(300);
+      setIsListening(true);
+      setSpeechError("");
+
+      // VAD segment watcher: flush on ~1.1s pause after speech, or every 6s max
+      clearVadInterval();
+      vadIntervalRef.current = setInterval(() => {
+        const rec = mediaRecorderRef.current;
+        if (!rec || rec.state !== "recording") return;
+
+        const now = Date.now();
+        const elapsed = now - segmentStartRef.current;
+        const silenceSinceSpeech = lastSpeechAtRef.current
+          ? now - lastSpeechAtRef.current
+          : 0;
+
+        if (spokeInSegmentRef.current && (silenceSinceSpeech >= 1100 || elapsed >= 6500)) {
+          discardSegmentRef.current = false;
+          rec.stop();
+        } else if (!spokeInSegmentRef.current && elapsed >= 5000) {
+          // Reset silent buffer cleanly so audio doesn't pile up
+          discardSegmentRef.current = true;
+          rec.stop();
+        }
+      }, 250);
+    } catch (err) {
+      console.debug("MediaRecorder start failed:", err);
+      setIsListening(false);
+    }
+  }, [startAudioMonitor]);
+
+  // ── Unified Stop / Start Listening ──
   const clearRestartTimer = () => {
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
@@ -196,24 +402,39 @@ function Step2Interview({ interviewData, user }) {
     }
   };
 
-  const stopRecognition = useCallback(() => {
-    clearRestartTimer();
-    setInterimText("");
-    if (recognitionRef.current && recognitionActiveRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch (err) {
-        console.debug("Recognition stop ignored:", err);
+  const stopRecognition = useCallback(
+    (flushCloud = false) => {
+      clearRestartTimer();
+      setInterimText("");
+      if (recognitionRef.current && recognitionActiveRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch (err) {
+          console.debug("Recognition stop ignored:", err);
+        }
       }
-    }
-    recognitionActiveRef.current = false;
-    setIsListening(false);
-  }, []);
+      recognitionActiveRef.current = false;
+      stopCloudRecorder(!flushCloud);
+      setIsListening(false);
+    },
+    [stopCloudRecorder]
+  );
 
   const startRecognition = useCallback(async () => {
     if (unmountedRef.current) return;
     if (!micOnRef.current || isAIPlayingRef.current || loadingRef.current) return;
-    if (!recognitionRef.current) return;
+
+    if (sttModeRef.current === "cloud") {
+      await startCloudRecorder();
+      return;
+    }
+
+    if (!recognitionRef.current) {
+      sttModeRef.current = "cloud";
+      setSttMode("cloud");
+      await startCloudRecorder();
+      return;
+    }
     if (recognitionActiveRef.current) return;
 
     const ok = await startAudioMonitor();
@@ -227,17 +448,17 @@ function Step2Interview({ interviewData, user }) {
     } catch (err) {
       if (err?.name === "InvalidStateError") {
         restartTimerRef.current = setTimeout(() => {
-          startRecognitionRef.current?.();
+          startListeningRef.current?.();
         }, 250);
       }
     }
-  }, [startAudioMonitor]);
+  }, [startAudioMonitor, startCloudRecorder]);
 
   useEffect(() => {
-    startRecognitionRef.current = startRecognition;
+    startListeningRef.current = startRecognition;
   }, [startRecognition]);
 
-  // ── Initialize SpeechRecognition once ──
+  // ── Initialize Browser SpeechRecognition (with instant Cloud fallback for Brave) ──
   useEffect(() => {
     unmountedRef.current = false;
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -284,12 +505,27 @@ function Step2Interview({ interviewData, user }) {
       if (code === "no-speech" || code === "aborted") {
         return;
       }
-      if (code === "not-allowed" || code === "service-not-allowed") {
+      // Brave blocks Google's SpeechRecognition backend with "network" or "service-not-allowed":
+      // automatically switch to Cloud Whisper STT so Brave works seamlessly!
+      if ((code === "network" || code === "service-not-allowed") && hasMediaRecorderApi()) {
+        recognitionActiveRef.current = false;
+        try {
+          rec.abort();
+        } catch (err) {
+          console.debug("Abort ignored:", err);
+        }
+        sttModeRef.current = "cloud";
+        setSttMode("cloud");
+        setSpeechError("");
+        setTimeout(() => startListeningRef.current?.(), 150);
+        return;
+      }
+      if (code === "not-allowed") {
         recognitionActiveRef.current = false;
         setIsListening(false);
         setMicOn(false);
         stopAudioMonitor();
-        setSpeechError("Microphone / speech permission blocked. Allow mic access in browser settings.");
+        setSpeechError("Microphone permission blocked. Allow mic access in browser settings.");
         return;
       }
       if (code === "audio-capture") {
@@ -298,23 +534,27 @@ function Step2Interview({ interviewData, user }) {
         setMicOn(false);
         stopAudioMonitor();
         setSpeechError("No working microphone detected. Check your input device.");
-        return;
-      }
-      if (code === "network") {
-        setSpeechError("Speech service connection issue — retrying...");
       }
     };
 
     rec.onend = () => {
       recognitionActiveRef.current = false;
-      setIsListening(false);
       setInterimText("");
 
-      if (!unmountedRef.current && micOnRef.current && !isAIPlayingRef.current && !loadingRef.current) {
+      if (
+        !unmountedRef.current &&
+        sttModeRef.current === "browser" &&
+        micOnRef.current &&
+        !isAIPlayingRef.current &&
+        !loadingRef.current
+      ) {
+        setIsListening(false);
         clearRestartTimer();
         restartTimerRef.current = setTimeout(() => {
-          startRecognitionRef.current?.();
+          startListeningRef.current?.();
         }, 200);
+      } else if (sttModeRef.current === "browser") {
+        setIsListening(false);
       }
     };
 
@@ -323,6 +563,7 @@ function Step2Interview({ interviewData, user }) {
     return () => {
       unmountedRef.current = true;
       clearRestartTimer();
+      clearVadInterval();
       try {
         rec.onend = null;
         rec.onerror = null;
@@ -331,11 +572,12 @@ function Step2Interview({ interviewData, user }) {
       } catch (err) {
         console.debug("Recognition abort ignored:", err);
       }
+      stopCloudRecorder(true);
       stopAudioMonitor();
     };
-  }, [stopAudioMonitor]);
+  }, [stopAudioMonitor, stopCloudRecorder]);
 
-  // ── Load TTS Voices (never blocks if voices are empty) ──
+  // ── Load TTS Voices ──
   useEffect(() => {
     if (!window.speechSynthesis) return;
 
@@ -365,7 +607,6 @@ function Step2Interview({ interviewData, user }) {
     const initialTimer = setTimeout(() => {
       const found = pickVoice();
       if (!found) {
-        // Fallback if browser delays/skips onvoiceschanged
         setTimeout(() => setVoicesLoaded(true), 1000);
       }
     }, 0);
@@ -395,7 +636,18 @@ function Step2Interview({ interviewData, user }) {
     setSpeechLang(lang);
     speechLangRef.current = lang;
     if (micOn && !isAIPlaying && !loading) {
-      stopRecognition();
+      stopRecognition(false);
+      setTimeout(() => startRecognition(), 220);
+    }
+  };
+
+  const handleSttModeToggle = () => {
+    const next = sttMode === "cloud" && hasSpeechRecognitionApi() ? "browser" : "cloud";
+    stopRecognition(false);
+    sttModeRef.current = next;
+    setSttMode(next);
+    setSpeechError("");
+    if (micOn && !isAIPlaying && !loading) {
       setTimeout(() => startRecognition(), 220);
     }
   };
@@ -407,7 +659,7 @@ function Step2Interview({ interviewData, user }) {
     if (micOn) {
       setMicOn(false);
       micOnRef.current = false;
-      stopRecognition();
+      stopRecognition(true);
       stopAudioMonitor();
     } else {
       setMicOn(true);
@@ -485,7 +737,7 @@ function Step2Interview({ interviewData, user }) {
           utter.onstart = () => {
             isAIPlayingRef.current = true;
             setIsAIPlaying(true);
-            stopRecognition();
+            stopRecognition(false);
             aiVideoRef.current?.play().catch(() => {});
           };
           utter.onend = finish;
@@ -497,7 +749,7 @@ function Step2Interview({ interviewData, user }) {
           setSubtitle(text);
           isAIPlayingRef.current = true;
           setIsAIPlaying(true);
-          stopRecognition();
+          stopRecognition(false);
           window.speechSynthesis.speak(utter);
         }, 140);
       }),
@@ -573,7 +825,7 @@ function Step2Interview({ interviewData, user }) {
     if (timeLeft !== 0 || loading) return;
     const autoSubmit = async () => {
       setTimerActive(false);
-      stopRecognition();
+      stopRecognition(false);
       await speakText("Time is up. Submitting your answer now.");
       const combined = [answer.trim(), interimText.trim()].filter(Boolean).join(" ");
       const finalAnswer = combined || "No answer provided. Time over.";
@@ -597,7 +849,7 @@ function Step2Interview({ interviewData, user }) {
 
     setSubmitError("");
     setTimerActive(false);
-    stopRecognition();
+    stopRecognition(false);
     setLoading(true);
 
     const res = await submitAnswer({
@@ -620,7 +872,7 @@ function Step2Interview({ interviewData, user }) {
   useEffect(() => {
     return () => {
       unmountedRef.current = true;
-      stopRecognition();
+      stopRecognition(false);
       stopAudioMonitor();
       window.speechSynthesis?.cancel();
       camStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -785,7 +1037,9 @@ function Step2Interview({ interviewData, user }) {
                 <div className="rounded-xl bg-white/[0.03] border border-white/6 px-3 py-2 text-center">
                   <p className="text-[11px] text-white/40">
                     {isListening
-                      ? "Mic is live — speak clearly, your words appear automatically."
+                      ? sttMode === "cloud"
+                        ? "Cloud Voice active (Brave/Universal) — speak clearly, pauses auto-transcribe."
+                        : "Mic is live — speak clearly, your words appear automatically."
                       : micOn && isAIPlaying
                       ? "Mic paused while AI speaks…"
                       : "Mic muted — unmute or type your answer."}
@@ -797,7 +1051,7 @@ function Step2Interview({ interviewData, user }) {
             {/* Candidate Camera / Avatar Card */}
             <div
               className={`relative rounded-2xl overflow-hidden bg-[#131620] border aspect-video flex items-center justify-center transition-all ${
-                isListening && micLevel > 12
+                isListening && micLevel > 10
                   ? "border-emerald-400/50 shadow-[0_0_24px_rgba(16,185,129,0.18)]"
                   : "border-white/10"
               }`}
@@ -898,11 +1152,10 @@ function Step2Interview({ interviewData, user }) {
                 </motion.button>
               </div>
 
-              {/* Speech Accent / Language + Manual Restart */}
-              <div className="flex items-center justify-between px-1 text-[10px] text-white/45">
+              {/* Speech Mode + Accent + Manual Restart */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[10px] text-white/45">
                 <div className="flex items-center gap-1.5">
                   <FiSliders size={10} />
-                  <span>Speech:</span>
                   {["en-IN", "en-US"].map((lang) => (
                     <button
                       key={lang}
@@ -917,13 +1170,27 @@ function Step2Interview({ interviewData, user }) {
                       {lang === "en-IN" ? "IN" : "US"}
                     </button>
                   ))}
+                  {hasSpeechRecognitionApi() && hasMediaRecorderApi() && (
+                    <button
+                      type="button"
+                      onClick={handleSttModeToggle}
+                      title="Switch between Cloud Whisper (works in Brave/Firefox) and Browser STT"
+                      className={`ml-1 px-1.5 py-0.5 rounded border transition ${
+                        sttMode === "cloud"
+                          ? "bg-violet-500/20 border-violet-400/35 text-violet-200"
+                          : "bg-white/10 border-white/15 text-white/70"
+                      }`}
+                    >
+                      {sttMode === "cloud" ? "Cloud STT" : "Browser STT"}
+                    </button>
+                  )}
                 </div>
 
                 {micOn && speechSupported && (
                   <button
                     type="button"
                     onClick={() => {
-                      stopRecognition();
+                      stopRecognition(false);
                       setTimeout(() => startRecognition(), 180);
                     }}
                     className="flex items-center gap-1 text-white/55 hover:text-white transition"
@@ -976,14 +1243,18 @@ function Step2Interview({ interviewData, user }) {
               </p>
             </motion.div>
 
-            {/* Answer Header + Live Interim Speech Strip */}
+            {/* Answer Header + Live Status */}
             <div className="flex items-center justify-between mb-1.5">
               <div className="flex items-center gap-2">
                 <label className="text-xs font-semibold text-white/75">Your Answer</label>
                 {isListening && (
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 border border-emerald-400/25 px-2 py-0.5 text-[10px] text-emerald-300">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-                    Listening ({speechLang})
+                    {sttMode === "cloud"
+                      ? isTranscribing
+                        ? "Transcribing…"
+                        : `Cloud Mic (${speechLang})`
+                      : `Listening (${speechLang})`}
                   </span>
                 )}
               </div>

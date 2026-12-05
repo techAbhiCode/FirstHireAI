@@ -575,3 +575,82 @@ export const getAllInterviews = async (req, res) => {
 
   }
 };
+
+export const transcribeAudio = async (req, res) => {
+  try {
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({
+        success: false,
+        message: "Speech transcription service is not configured",
+      });
+    }
+
+    const { audioBase64, mimeType = "audio/webm", language = "en" } = req.body || {};
+
+    if (!audioBase64 || typeof audioBase64 !== "string") {
+      return res.status(400).json({
+        success: false,
+        message: "Audio payload is required",
+      });
+    }
+
+    const cleanedBase64 = audioBase64.replace(/^data:[^;]+;base64,/, "");
+    const buffer = Buffer.from(cleanedBase64, "base64");
+
+    if (buffer.length < 500) {
+      return res.status(200).json({ success: true, text: "" });
+    }
+
+    const ext = mimeType.includes("mp4")
+      ? "mp4"
+      : mimeType.includes("ogg")
+      ? "ogg"
+      : mimeType.includes("wav")
+      ? "wav"
+      : mimeType.includes("mpeg")
+      ? "mp3"
+      : "webm";
+
+    const formData = new FormData();
+    formData.append("file", new Blob([buffer], { type: mimeType }), `speech.${ext}`);
+    formData.append("model", "whisper-large-v3-turbo");
+    formData.append("language", String(language).split("-")[0] || "en");
+    formData.append(
+      "prompt",
+      "Technical and HR software engineering mock interview response."
+    );
+    formData.append("response_format", "json");
+
+    const groqRes = await fetch(
+      "https://api.groq.com/openai/v1/audio/transcriptions",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: formData,
+      }
+    );
+
+    if (!groqRes.ok) {
+      const errText = await groqRes.text();
+      return res.status(groqRes.status).json({
+        success: false,
+        message: `Transcription failed: ${errText}`,
+      });
+    }
+
+    const data = await groqRes.json();
+    return res.status(200).json({
+      success: true,
+      text: (data?.text || "").trim(),
+    });
+  } catch (error) {
+    console.log(error);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};

@@ -2,6 +2,7 @@ import proxy from "express-http-proxy";
 
 export const proxyWithUser = (serviceUrl) => {
   return proxy(serviceUrl, {
+    limit: "10mb",
     proxyReqOptDecorator: (proxyReqOpts, srcReq) => {
       const headers = proxyReqOpts.headers || {};
       if (srcReq.user) {

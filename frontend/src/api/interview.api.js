@@ -1,4 +1,3 @@
-import axios from "axios";
 import api from "../utils/axios";
 
 
@@ -84,4 +83,18 @@ export const getAllInterviews = async () => {
 
   
 
+};
+
+// ---------------------------------------
+// Transcribe Audio (Brave/Universal Fallback)
+// ---------------------------------------
+
+export const transcribeAudio = async (data) => {
+  try {
+    const response = await api.post(`/api/interview/transcribe`, data);
+    return response.data;
+  } catch (error) {
+    console.log(error);
+    return null;
+  }
 };
