@@ -14,9 +14,34 @@ const resumeSchema = new mongoose.Schema(
       required: true,
     },
 
+    jobDescription: {
+      type: String,
+      default: "",
+    },
+
     score: {
       type: Number,
       default: 0,
+    },
+
+    keywordMatchRate: {
+      type: Number,
+      default: 0,
+    },
+
+    jdAlignmentSummary: {
+      type: String,
+      default: "",
+    },
+
+    matchedKeywords: {
+      type: [String],
+      default: [],
+    },
+
+    atsBreakdown: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
     },
 
     summary: {

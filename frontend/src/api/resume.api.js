@@ -1,6 +1,4 @@
-import axios from "axios";
 import api from "../utils/axios";
-
 
 export const getResume = async () => {
   try {
@@ -10,4 +8,9 @@ export const getResume = async () => {
     console.warn("Resume API error:", error?.response?.data || error?.message || error);
     return null;
   }
+};
+
+export const analyzeResumeWithJD = async (jobDescription) => {
+  const response = await api.post("/api/resume/analyze-jd", { jobDescription });
+  return response?.data ?? null;
 };
