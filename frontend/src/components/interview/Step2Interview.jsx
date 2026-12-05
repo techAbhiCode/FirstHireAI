@@ -349,7 +349,23 @@ function Step2Interview({ interviewData, user }) {
 
               if (res?.success === false) {
                 if (!unmountedRef.current) {
-                  setSpeechError(res.message || "Cloud voice transcription failed.");
+                  if (res.code === "RATE_LIMIT") {
+                    // Stop hammering Groq Whisper on 429; switch to browser STT if usable, else notify cleanly
+                    if (hasSpeechRecognitionApi() && !navigator.brave) {
+                      sttModeRef.current = "browser";
+                      setSttMode("browser");
+                      setSpeechError("Cloud voice token limit reached — switched to browser voice.");
+                      setTimeout(() => startListeningRef.current?.(), 200);
+                    } else {
+                      stopCloudRecorder(true);
+                      setIsListening(false);
+                      setSpeechError(
+                        "Cloud voice token limit reached. You can still type your answer below or click Reconnect Mic shortly."
+                      );
+                    }
+                  } else {
+                    setSpeechError(res.message || "Cloud voice transcription failed.");
+                  }
                 }
               } else {
                 const text = res?.text?.trim();
@@ -402,7 +418,7 @@ function Step2Interview({ interviewData, user }) {
       console.debug("MediaRecorder start failed:", err);
       setIsListening(false);
     }
-  }, [startAudioMonitor]);
+  }, [startAudioMonitor, stopCloudRecorder]);
 
   // ── Unified Stop / Start Listening ──
   const clearRestartTimer = () => {
@@ -922,6 +938,11 @@ function Step2Interview({ interviewData, user }) {
             {interviewData.role && (
               <span className="hidden sm:inline-flex items-center rounded-full bg-white/6 border border-white/10 px-2.5 py-0.5 text-[11px] text-white/70">
                 {interviewData.type === "hr" ? "HR" : "Technical"} · {interviewData.role}
+              </span>
+            )}
+            {interviewData.isLocalFallback && (
+              <span className="inline-flex items-center rounded-full bg-amber-500/15 border border-amber-400/30 px-2.5 py-0.5 text-[10px] font-medium text-amber-200">
+                Offline Mock Mode
               </span>
             )}
           </div>

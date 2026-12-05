@@ -21,6 +21,11 @@ function InterviewPage({user}) {
 
         const data = response?.interview;
 
+        if (!data) {
+          navigate("/interview", { replace: true });
+          return;
+        }
+
         if (data.status === "completed") {
           navigate(`/interview/${id}/report`, {
             replace: true,
@@ -52,6 +57,7 @@ function InterviewPage({user}) {
         interviewId: interview._id,
         role: interview.role,
         type: interview.type,
+        isLocalFallback: Boolean(interview.isLocalFallback),
         currentQuestion: interview.currentQuestion,
         totalQuestions: interview.questions.length,
         question: interview.questions[interview.currentQuestion],

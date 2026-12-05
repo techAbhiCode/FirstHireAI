@@ -1,6 +1,5 @@
-import React, { useEffect, useState } from "react";
+import { useState } from "react";
 import { motion } from "motion/react";
-import axios from "axios";
 
 import {
   FiArrowLeft,
@@ -18,13 +17,13 @@ import { setResume } from "../../redux/resumeSlice";
 import { useNavigate } from "react-router-dom";
 import api from "../../utils/axios";
 import { startInterview } from "../../api/interview.api";
-import { useCoins } from "../../api/user.api";
+import { useCoins as spendInterviewCoins } from "../../api/user.api";
 
 function Step1SetUp({ user, setUser }) {
   const dispatch = useDispatch();
   const { resume } = useSelector((state) => state.resume);
 
-  const [role, setRole]         = useState("");
+  const [role, setRole]         = useState(() => resume?.role || "");
   const [type, setType]         = useState("technical");
   const [useResume, setUseResume] = useState(!!resume);
   const [file, setFile]         = useState(null);
@@ -33,22 +32,21 @@ function Step1SetUp({ user, setUser }) {
 
   const navigate = useNavigate();
 
-  useEffect(() => {
-    setUseResume(!!resume);
-    if (resume?.role) setRole(resume.role);
-  }, [resume]);
-
   const uploadResume = async () => {
     if (!file) return;
     try {
       setUploading(true);
-      const coinResponse = await useCoins({ coins: 10, action: "resume-score" })
-      
-      setUser((prev) => ({ ...prev, interviewCoin: coinResponse.interviewCoin }));
+      const coinResponse = await spendInterviewCoins({ coins: 10, action: "resume-score" });
+      if (coinResponse?.interviewCoin !== undefined) {
+        setUser((prev) => ({ ...prev, interviewCoin: coinResponse.interviewCoin }));
+      }
       const formData = new FormData();
       formData.append("resume", file);
       const response = await api.post("/api/resume/upload", formData);
-      dispatch(setResume(response.data.data));
+      const uploaded = response.data.data;
+      dispatch(setResume(uploaded));
+      setUseResume(true);
+      if (uploaded?.suggestedRole && !role) setRole(uploaded.suggestedRole);
       setUploading(false);
     } catch (error) {
       console.log(error);
@@ -57,22 +55,20 @@ function Step1SetUp({ user, setUser }) {
   };
 
   const start = async () => {
-   
-      setStarting(true);
-      const response = await startInterview({ role, type, useResume, resume })
-       
-       
-      
-      if (response) {
-        const coinResponse = await useCoins({ coins: 50, action: "interview" })
-        
-    
+    setStarting(true);
+    const response = await startInterview({ role, type, useResume, resume });
+
+    if (response && !response.isLocalFallback) {
+      const coinResponse = await spendInterviewCoins({ coins: 50, action: "interview" });
+      if (coinResponse?.interviewCoin !== undefined) {
         setUser((prev) => ({ ...prev, interviewCoin: coinResponse.interviewCoin }));
       }
-      setStarting(false);
+    }
+
+    setStarting(false);
+    if (response?.interviewId) {
       navigate(`/interview/${response.interviewId}`);
-    
-    
+    }
   };
 
   return (

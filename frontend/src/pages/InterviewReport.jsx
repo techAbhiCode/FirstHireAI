@@ -22,6 +22,11 @@ function InterviewReport({ user, setUser }) {
 
         const interview = response?.interview;
 
+        if (!interview) {
+          navigate("/dashboard", { replace: true });
+          return;
+        }
+
         if (interview.status !== "completed") {
           navigate(`/interview/${id}`, {
             replace: true,

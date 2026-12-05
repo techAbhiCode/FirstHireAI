@@ -637,9 +637,14 @@ export const transcribeAudio = async (req, res) => {
 
     if (!groqRes.ok) {
       const errText = await groqRes.text();
+      const isRateLimit =
+        groqRes.status === 429 || /rate.?limit|quota|tokens?/i.test(errText);
       return res.status(groqRes.status).json({
         success: false,
-        message: `Transcription failed: ${errText}`,
+        code: isRateLimit ? "RATE_LIMIT" : "TRANSCRIBE_ERROR",
+        message: isRateLimit
+          ? "Voice transcription token limit reached. Switching to browser voice or manual typing."
+          : `Transcription failed: ${errText}`,
       });
     }
 
